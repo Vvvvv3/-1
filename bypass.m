@@ -1,97 +1,24 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <stdint.h>
-#import <string.h>
+#import <AVFoundation/AVFoundation.h>
+#import <WebKit/WebKit.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <sqlite3.h>
+#import <stdio.h>
 
-static NSString *gPath = nil;
-static NSString *gSourcePath = nil;
-static NSString *gStatus = @"";
-static NSString *gPreview = @"";
-static NSInteger gReplaced = 0;
+static NSMutableArray<NSString *> *gLogs = nil;
 
-static NSArray<NSString *> *findAllPlayerInfo(NSString *home) {
-    NSMutableArray<NSString *> *res = [NSMutableArray array];
-    NSFileManager *fm = [NSFileManager defaultManager];
-
-    NSArray *direct = @[
-        [home stringByAppendingPathComponent:@"Documents/save/player_info_p2f.xml"],
-        [home stringByAppendingPathComponent:@"save/player_info_p2f.xml"],
-        [home stringByAppendingPathComponent:@"Documents/player_info_p2f.xml"]
-    ];
-    for (NSString *p in direct) {
-        if ([fm fileExistsAtPath:p] && ![res containsObject:p]) [res addObject:p];
+static void addLog(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    @synchronized (gLogs) {
+        if (gLogs.count > 120) [gLogs removeObjectAtIndex:0];
+        [gLogs addObject:s];
     }
-
-    NSString *docsData = [home stringByAppendingPathComponent:@"Documents/Data/Application"];
-    NSArray *dirs = [fm contentsOfDirectoryAtPath:docsData error:nil];
-    for (NSString *d in dirs) {
-        NSString *base = [docsData stringByAppendingPathComponent:d];
-        NSArray *sub = @[
-            [base stringByAppendingPathComponent:@"Documents/save/player_info_p2f.xml"],
-            [base stringByAppendingPathComponent:@"save/player_info_p2f.xml"]
-        ];
-        for (NSString *p in sub) {
-            if ([fm fileExistsAtPath:p] && ![res containsObject:p]) [res addObject:p];
-        }
-    }
-    return res;
-}
-
-static NSData *xorDecodePayload(NSData *data) {
-    if (data.length <= 8) return nil;
-    const uint8_t *src = (const uint8_t *)data.bytes + 8;
-    NSUInteger len = data.length - 8;
-    NSMutableData *out = [NSMutableData dataWithLength:len];
-    uint8_t *dst = out.mutableBytes;
-    for (NSUInteger i = 0; i < len; i++) dst[i] = src[i] ^ 0xFF;
-    return out;
-}
-
-static NSData *xorEncodePayload(NSData *payload) {
-    NSUInteger len = payload.length;
-    NSMutableData *out = [NSMutableData dataWithLength:len + 8];
-    memcpy(out.mutableBytes, "fbn_pack", 8);
-    const uint8_t *src = payload.bytes;
-    uint8_t *dst = (uint8_t *)out.mutableBytes + 8;
-    for (NSUInteger i = 0; i < len; i++) dst[i] = src[i] ^ 0xFF;
-    return out;
-}
-
-static NSString *patchPointMonets(NSString *xml, NSInteger *countOut) {
-    NSError *err = nil;
-    NSRegularExpression *re = [NSRegularExpression
-        regularExpressionWithPattern:@"(<PointMonets[^>]*Value\\s*=\\s*\")(\\d+)(\")"
-                             options:0
-                               error:&err];
-    if (!re) {
-        if (countOut) *countOut = 0;
-        return xml;
-    }
-
-    __block NSInteger count = 0;
-    __block NSUInteger last = 0;
-    NSMutableString *out = [NSMutableString string];
-
-    [re enumerateMatchesInString:xml
-                         options:0
-                           range:NSMakeRange(0, xml.length)
-                     usingBlock:^(NSTextCheckingResult * _Nullable result, NSMatchingFlags flags, BOOL * _Nonnull stop) {
-        if (!result) return;
-        NSRange full = result.range;
-        [out appendString:[xml substringWithRange:NSMakeRange(last, full.location - last)]];
-        NSString *prefix = [xml substringWithRange:[result rangeAtIndex:1]];
-        NSString *suffix = [xml substringWithRange:[result rangeAtIndex:3]];
-        [out appendFormat:@"%@999999%@", prefix, suffix];
-        last = full.location + full.length;
-        count++;
-    }];
-
-    if (last < xml.length) {
-        [out appendString:[xml substringFromIndex:last]];
-    }
-
-    if (countOut) *countOut = count;
-    return out;
+    NSLog(@"[JavDBProbe] %@", s);
 }
 
 static void showPanel(NSString *text) {
@@ -111,14 +38,14 @@ static void showPanel(NSString *text) {
         CGFloat w = window.bounds.size.width - 20;
         CGFloat h = window.bounds.size.height - 40;
         UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(10, 20, w, h)];
-        panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.93];
+        panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.94];
         panel.layer.cornerRadius = 10;
         panel.clipsToBounds = YES;
 
         UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(5, 5, w - 10, h - 40)];
         tv.backgroundColor = [UIColor clearColor];
         tv.textColor = [UIColor yellowColor];
-        tv.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
+        tv.font = [UIFont monospacedSystemFontOfSize:8 weight:UIFontWeightRegular];
         tv.text = text;
         tv.editable = NO;
         [panel addSubview:tv];
@@ -128,86 +55,172 @@ static void showPanel(NSString *text) {
         [close setTitle:@"关闭" forState:UIControlStateNormal];
         [close addTarget:panel action:@selector(removeFromSuperview) forControlEvents:UIControlEventTouchUpInside];
         [panel addSubview:close];
-
         [window addSubview:panel];
     });
 }
 
-static void runPatch(void) {
+static void dumpPrefs(NSMutableString *out) {
+    NSString *home = NSHomeDirectory();
+    NSString *prefDir = [home stringByAppendingPathComponent:@"Library/Preferences"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *files = [fm contentsOfDirectoryAtPath:prefDir error:nil];
+    [out appendString:@"\n--- Preferences ---\n"];
+    for (NSString *f in files) {
+        if (![f hasSuffix:@".plist"]) continue;
+        NSString *full = [prefDir stringByAppendingPathComponent:f];
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:full];
+        [out appendFormat:@"%@: %lu keys\n", f, (unsigned long)d.count];
+        int n = 0;
+        for (id k in d.allKeys) {
+            NSString *ks = [k description];
+            NSString *vs = [[d objectForKey:k] description];
+            if (ks.length > 80) ks = [ks substringToIndex:80];
+            if (vs.length > 120) vs = [vs substringToIndex:120];
+            [out appendFormat:@"  %@ = %@\n", ks, vs];
+            if (++n > 35) { [out appendString:@"  ...\n"]; break; }
+        }
+    }
+}
+
+static void dumpSQLite(NSMutableString *out) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *home = NSHomeDirectory();
-    NSArray<NSString *> *files = findAllPlayerInfo(home);
-    if (files.count == 0) {
-        gPath = @"未找到 player_info_p2f.xml";
-        gStatus = @"not found";
-        return;
-    }
-
-    gPath = files.firstObject;
-    NSString *bakPath = [gPath stringByAppendingString:@".bak_v9"];
-
-    NSData *srcData = nil;
-    if ([fm fileExistsAtPath:bakPath]) {
-        srcData = [NSData dataWithContentsOfFile:bakPath];
-        gSourcePath = bakPath;
-    } else {
-        srcData = [NSData dataWithContentsOfFile:gPath];
-        gSourcePath = gPath;
-    }
-
-    if (!srcData || srcData.length <= 8) {
-        gStatus = @"source too small";
-        return;
-    }
-
-    const uint8_t *b = srcData.bytes;
-    if (memcmp(b, "fbn_pack", 8) != 0) {
-        gStatus = [NSString stringWithFormat:@"bad magic %02X %02X %02X %02X", b[0], b[1], b[2], b[3]];
-        return;
-    }
-
-    NSData *decoded = xorDecodePayload(srcData);
-    NSString *xml = [[NSString alloc] initWithData:decoded encoding:NSUTF8StringEncoding];
-    if (!xml) {
-        gStatus = @"utf8 decode failed";
-        return;
-    }
-
-    NSInteger count = 0;
-    NSString *patched = patchPointMonets(xml, &count);
-    gReplaced = count;
-
-    if (count > 0) {
-        NSData *patchedPayload = [patched dataUsingEncoding:NSUTF8StringEncoding];
-        NSData *encoded = xorEncodePayload(patchedPayload);
-
-        // 备份当前活动文件，避免再次改坏无法恢复
-        if ([fm fileExistsAtPath:gPath]) {
-            NSData *current = [NSData dataWithContentsOfFile:gPath];
-            [current writeToFile:[gPath stringByAppendingString:@".bak_before_v10"] atomically:YES];
+    NSArray *dirs = @[@"Documents", @"Library/Application Support", @"Library"];
+    for (NSString *d in dirs) {
+        NSString *dirPath = [home stringByAppendingPathComponent:d];
+        NSArray *files = [fm contentsOfDirectoryAtPath:dirPath error:nil];
+        for (NSString *f in files) {
+            NSString *low = f.lowercaseString;
+            if (!([low hasSuffix:@".db"] || [low hasSuffix:@".sqlite"] || [low hasSuffix:@".sqlite3"] || [low containsString:@"database"])) continue;
+            NSString *dbPath = [dirPath stringByAppendingPathComponent:f];
+            [out appendFormat:@"\nDB: %@\n", dbPath];
+            sqlite3 *db = NULL;
+            if (sqlite3_open([dbPath UTF8String], &db) == SQLITE_OK) {
+                sqlite3_stmt *stmt = NULL;
+                if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table'", -1, &stmt, NULL) == SQLITE_OK) {
+                    while (sqlite3_step(stmt) == SQLITE_ROW) {
+                        const char *tname = (const char *)sqlite3_column_text(stmt, 0);
+                        if (!tname) continue;
+                        [out appendFormat:@" table: %s\n", tname];
+                        NSString *q = [NSString stringWithFormat:@"SELECT * FROM \"%s\" LIMIT 10", tname];
+                        sqlite3_stmt *s2 = NULL;
+                        if (sqlite3_prepare_v2(db, q.UTF8String, -1, &s2, NULL) == SQLITE_OK) {
+                            int cols = sqlite3_column_count(s2);
+                            while (sqlite3_step(s2) == SQLITE_ROW) {
+                                NSMutableString *row = [NSMutableString string];
+                                for (int i = 0; i < cols; i++) {
+                                    const char *cn = sqlite3_column_name(s2, i);
+                                    const char *cv = (const char *)sqlite3_column_text(s2, i);
+                                    [row appendFormat:@"%s=%.40s ", cn ?: "?", cv ?: "NULL"];
+                                }
+                                if (row.length > 160) row = [[row substringToIndex:160] mutableCopy];
+                                [out appendFormat:@"   %@\n", row];
+                            }
+                            sqlite3_finalize(s2);
+                        }
+                    }
+                }
+                sqlite3_finalize(stmt);
+                sqlite3_close(db);
+            }
         }
+    }
+}
 
-        NSError *werr = nil;
-        BOOL ok = [encoded writeToFile:gPath options:NSDataWritingAtomic error:&werr];
-        gStatus = [NSString stringWithFormat:@"patched=%ld write=%d src=%@ err=%@",
-                   (long)count, ok, bakPath.lastPathComponent, werr.localizedDescription ?: @"nil"];
-        gPreview = patched.length > 1200 ? [patched substringToIndex:1200] : patched;
-    } else {
-        gStatus = @"decoded OK but PointMonets not found";
-        gPreview = xml.length > 1200 ? [xml substringToIndex:1200] : xml;
+static void scanBinaryStrings(NSMutableString *out) {
+    NSArray *kws = @[@"vip", @"is_vip", @"isVip", @"expire", @"premium", @"member",
+                     @"order", @"purchase", @"subscribe", @"api/", @"m3u8", @"play",
+                     @"download", @"token", @"user", @"auth", @"level", @"svip"];
+    NSString *bundle = NSBundle.mainBundle.bundlePath;
+    NSArray *targets = @[
+        [bundle stringByAppendingPathComponent:@"Frameworks/App.framework/App"],
+        [bundle stringByAppendingPathComponent:@"Runner"]
+    ];
+    for (NSString *path in targets) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data) continue;
+        [out appendFormat:@"\nScan: %@ (%lu bytes)\n", path.lastPathComponent, (unsigned long)data.length];
+        const uint8_t *b = data.bytes;
+        NSUInteger len = data.length;
+        NSMutableArray *found = [NSMutableArray array];
+        NSUInteger i = 0;
+        while (i < len && found.count < 50) {
+            if (b[i] >= 0x20 && b[i] <= 0x7E) {
+                NSUInteger j = i;
+                while (j < len && b[j] >= 0x20 && b[j] <= 0x7E && (j - i) < 160) j++;
+                if (j - i >= 4) {
+                    NSString *s = [[NSString alloc] initWithBytes:b + i length:j - i encoding:NSASCIIStringEncoding];
+                    NSString *low = s.lowercaseString;
+                    for (NSString *k in kws) {
+                        if ([low containsString:k]) {
+                            if (![found containsObject:s]) [found addObject:s];
+                            break;
+                        }
+                    }
+                }
+                i = j;
+            } else {
+                i++;
+            }
+        }
+        for (NSString *s in found) {
+            if (s.length > 140) s = [s substringToIndex:140];
+            [out appendFormat:@"  %@\n", s];
+        }
+    }
+}
+
+static void hookAVAndWeb(void) {
+    // Hook AVURLAsset initWithURL:options:
+    Class avAsset = NSClassFromString(@"AVURLAsset");
+    SEL initSel = NSSelectorFromString(@"initWithURL:options:");
+    Method m = class_getInstanceMethod(avAsset, initSel);
+    if (m) {
+        IMP orig = method_getImplementation(m);
+        IMP newImp = imp_implementationWithBlock(^id(id self, NSURL *URL, NSDictionary *options) {
+            addLog(@"AVURLAsset URL: %@", URL.absoluteString);
+            return ((id(*)(id, SEL, NSURL *, NSDictionary *))orig)(self, initSel, URL, options);
+        });
+        method_setImplementation(m, newImp);
+    }
+
+    // Hook WKWebView loadRequest:
+    Class wk = NSClassFromString(@"WKWebView");
+    SEL loadSel = NSSelectorFromString(@"loadRequest:");
+    Method wm = class_getInstanceMethod(wk, loadSel);
+    if (wm) {
+        IMP orig = method_getImplementation(wm);
+        IMP newImp = imp_implementationWithBlock(^id(id self, NSURLRequest *req) {
+            addLog(@"WKWebView URL: %@", req.URL.absoluteString);
+            return ((id(*)(id, SEL, NSURLRequest *))orig)(self, loadSel, req);
+        });
+        method_setImplementation(wm, newImp);
     }
 }
 
 __attribute__((constructor))
-static void initPatch(void) {
+static void initProbe(void) {
     @autoreleasepool {
-        runPatch();
+        gLogs = [NSMutableArray array];
+        hookAVAndWeb();
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            NSString *text = [NSString stringWithFormat:
-                @"IAPBypass v10 (PointMonets only)\nTarget: %@\nSource: %@\nStatus: %@\nReplaced: %ld\n---\n%@",
-                gPath ?: @"(nil)", gSourcePath ?: @"(nil)", gStatus ?: @"-", (long)gReplaced, gPreview ?: @""];
-            showPanel(text);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
+            NSMutableString *out = [NSMutableString string];
+            [out appendFormat:@"JavDB Flutter Probe\nOS: %@\nBundle: %@\n\n",
+                NSProcessInfo.processInfo.operatingSystemVersionString,
+                NSBundle.mainBundle.bundleIdentifier];
+
+            dumpPrefs(out);
+            dumpSQLite(out);
+            scanBinaryStrings(out);
+
+            [out appendString:@"\n--- Runtime URLs ---\n"];
+            @synchronized (gLogs) {
+                for (NSString *l in gLogs) [out appendFormat:@"%@\n", l];
+            }
+
+            if (out.length > 16000) out = [[out substringToIndex:16000] mutableCopy];
+            showPanel(out);
         });
     }
 }
