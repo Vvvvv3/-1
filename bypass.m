@@ -9,15 +9,18 @@
 #import <dlfcn.h>
 #import <stdarg.h>
 #import <string.h>
+#import <sys/stat.h>
 
 static NSMutableArray *gObservers = nil;
 static Class gFakeTxClass = Nil;
+static NSObject *gXMLLock = nil;
 static volatile BOOL gPatchingXML = NO;
 static NSString *gXMLPath = nil;
 static NSInteger gXMLReplacements = 0;
+static NSString *gXMLMatchedLines = @"";
 static NSString *gXMLPreview = @"";
 static NSString *gHookedInfo = @"";
-static BOOL gDidPatch = NO;
+static BOOL gFoundXML = NO;
 
 static void IAPLog(NSString *format, ...) {
     va_list args;
@@ -84,15 +87,15 @@ static void showDebugPanel(NSString *text) {
         UIWindow *window = getKeyWindow();
         if (!window) return;
 
-        UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(10, 70, window.bounds.size.width - 20, 340)];
-        panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.88];
+        UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(10, 70, window.bounds.size.width - 20, 380)];
+        panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.9];
         panel.layer.cornerRadius = 10;
         panel.clipsToBounds = YES;
 
         UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(5, 5, panel.bounds.size.width - 10, panel.bounds.size.height - 35)];
         tv.backgroundColor = [UIColor clearColor];
         tv.textColor = [UIColor yellowColor];
-        tv.font = [UIFont systemFontOfSize:10];
+        tv.font = [UIFont systemFontOfSize:9];
         tv.text = text;
         tv.editable = NO;
         [panel addSubview:tv];
@@ -111,30 +114,65 @@ static void showDebugPanel(NSString *text) {
 
 static NSString *findPlayerInfoPath(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSMutableArray *roots = [NSMutableArray array];
+    NSMutableArray *candidates = [NSMutableArray array];
+
     NSString *home = NSHomeDirectory();
-    if (home) [roots addObject:home];
-    NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    if (docs.count) [roots addObject:docs.firstObject];
+    if (home) {
+        [candidates addObject:[home stringByAppendingPathComponent:@"Documents/save/player_info_p2f.xml"]];
+        [candidates addObject:[home stringByAppendingPathComponent:@"save/player_info_p2f.xml"]];
+        [candidates addObject:[home stringByAppendingPathComponent:@"Documents/player_info_p2f.xml"]];
 
-    for (NSString *root in roots) {
-        NSString *p1 = [root stringByAppendingPathComponent:@"Documents/save/player_info_p2f.xml"];
-        if ([fm fileExistsAtPath:p1]) return p1;
-        NSString *p2 = [root stringByAppendingPathComponent:@"save/player_info_p2f.xml"];
-        if ([fm fileExistsAtPath:p2]) return p2;
+        NSString *docsData = [home stringByAppendingPathComponent:@"Documents/Data/Application"];
+        if ([fm fileExistsAtPath:docsData]) {
+            NSArray *dirs = [fm contentsOfDirectoryAtPath:docsData error:nil];
+            for (NSString *d in dirs) {
+                NSString *base = [docsData stringByAppendingPathComponent:d];
+                [candidates addObject:[base stringByAppendingPathComponent:@"Documents/save/player_info_p2f.xml"]];
+                [candidates addObject:[base stringByAppendingPathComponent:@"save/player_info_p2f.xml"]];
+                [candidates addObject:[base stringByAppendingPathComponent:@"Documents/player_info_p2f.xml"]];
+            }
+        }
+    }
 
-        NSDirectoryEnumerator *en = [fm enumeratorAtPath:root];
+    for (NSString *c in candidates) {
+        if ([fm fileExistsAtPath:c]) return c;
+    }
+
+    if (home) {
+        NSDirectoryEnumerator *en = [fm enumeratorAtPath:home];
         NSString *rel;
-        int count = 0;
-        while ((rel = [en nextObject]) && count < 4000) {
-            count++;
-            if ([rel hasSuffix:@"player_info_p2f.xml"]) {
-                NSString *full = [root stringByAppendingPathComponent:rel];
+        int cnt = 0;
+        while ((rel = [en nextObject]) && cnt < 30000) {
+            cnt++;
+            if ([rel.lastPathComponent isEqualToString:@"player_info_p2f.xml"]) {
+                NSString *full = [home stringByAppendingPathComponent:rel];
                 if ([fm fileExistsAtPath:full]) return full;
             }
         }
     }
     return nil;
+}
+
+static NSString *extractInterestingLines(NSString *xml) {
+    NSArray *lines = [xml componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSMutableArray *hits = [NSMutableArray array];
+    NSArray *kws = @[@"coin", @"hint", @"gold", @"money", @"credit", @"balance", @"cheat", @"purchase", @"sale", @"buy", @"cash", @"wallet"];
+    for (NSString *line in lines) {
+        NSString *low = line.lowercaseString;
+        for (NSString *k in kws) {
+            if ([low containsString:k]) {
+                NSString *trim = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (trim.length > 160) trim = [trim substringToIndex:160];
+                [hits addObject:trim];
+                break;
+            }
+        }
+        if (hits.count >= 24) break;
+    }
+    if (hits.count == 0) {
+        return [xml substringToIndex:MIN((NSUInteger)900, xml.length)];
+    }
+    return [hits componentsJoinedByString:@"\n"];
 }
 
 static NSInteger applyRegex(NSMutableString *xml, NSString *pattern, NSString *replacement) {
@@ -152,13 +190,22 @@ static NSString *patchXMLString(NSString *input, NSInteger *outMatches) {
     NSMutableString *xml = [input mutableCopy];
     NSInteger total = 0;
 
+    // <Coin>123</Coin> 这类标签
     total += applyRegex(xml,
-        @"(<[^>]*(?:coin|hint|gold|money|credit)[^>]*>\\s*)(\\d+)(\\s*<)",
+        @"(<[^>]*(?:coin|hint|gold|money|credit|balance|cash|wallet)[^>]*>\\s*)(\\d+)(\\s*<)",
         @"${1}999999${3}");
 
+    // <Item name="coins" value="123"/> 这类属性
     total += applyRegex(xml,
-        @"(<[^>]*(?:coin|hint|gold|money|credit)[^>]*?\\b(?:val(?:ue)?|count|num|amount|balance)\\s*=\\s*[\"'])(\\d+)([\"'])",
+        @"(<[^>]*(?:coin|hint|gold|money|credit|balance|cash|wallet)[^>]*?\\b(?:value|val|count|cnt|num|amount|balance|number|qty)\\s*=\\s*[\"'])(\\d+)([\"'])",
         @"${1}999999${3}");
+
+    // name/id/key 属性里含关键词，后面跟 value 属性
+    total += applyRegex(xml,
+        @"(<[^>]*(?:name|id|key)\\s*=\\s*[\"'][^\"']*(?:coin|hint|gold|money|credit|balance|cash|wallet)[^\"']*[\"'][^>]*?\\b(?:value|val|count|cnt|num|amount|balance|number|qty)\\s*=\\s*[\"'])(\\d+)([\"'])",
+        @"${1}999999${3}");
+
+    // _cheatOn = 0 标志位（可选，先不动，只输出）
 
     if (outMatches) *outMatches = total;
     return xml;
@@ -166,53 +213,56 @@ static NSString *patchXMLString(NSString *input, NSInteger *outMatches) {
 
 static void patchXMLFile(NSString *path) {
     if (!path || path.length == 0) return;
-    if (gPatchingXML) return;
-    gPatchingXML = YES;
+    @synchronized (gXMLLock) {
+        if (gPatchingXML) return;
+        gPatchingXML = YES;
 
-    @try {
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSData *data = [NSData dataWithContentsOfFile:path];
-        if (!data) { gPatchingXML = NO; return; }
+        @try {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSData *data = [NSData dataWithContentsOfFile:path];
+            if (!data) { gPatchingXML = NO; return; }
 
-        NSString *orig = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        if (!orig) orig = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
-        if (!orig) orig = [[NSString alloc] initWithData:data encoding:NSUTF16StringEncoding];
-        if (!orig) { gPatchingXML = NO; return; }
+            NSString *orig = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            if (!orig) orig = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+            if (!orig) orig = [[NSString alloc] initWithData:data encoding:NSUTF16StringEncoding];
+            if (!orig) { gPatchingXML = NO; return; }
 
-        NSString *bakPath = [path stringByAppendingString:@".bak"];
-        if (![fm fileExistsAtPath:bakPath]) {
-            [data writeToFile:bakPath atomically:YES];
+            NSString *bakPath = [path stringByAppendingString:@".bak"];
+            if (![fm fileExistsAtPath:bakPath]) {
+                [data writeToFile:bakPath atomically:YES];
+            }
+
+            NSInteger matches = 0;
+            NSString *patched = patchXMLString(orig, &matches);
+
+            gXMLPath = path;
+            gXMLReplacements = matches;
+            gFoundXML = YES;
+            gXMLMatchedLines = extractInterestingLines(patched);
+            gXMLPreview = [patched substringToIndex:MIN((NSUInteger)900, patched.length)];
+
+            if (matches > 0 && ![patched isEqualToString:orig]) {
+                [patched writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                IAPLog(@"XML patched: %@ (%ld replacements)", path, (long)matches);
+            } else {
+                IAPLog(@"XML read, no replacement: %@", path);
+            }
+
+            NSString *dumpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"player_info_dump.xml"];
+            [patched writeToFile:dumpPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        } @catch (NSException *e) {
+            IAPLog(@"patchXMLFile exception: %@", e);
         }
 
-        NSInteger matches = 0;
-        NSString *patched = patchXMLString(orig, &matches);
-
-        gXMLPath = path;
-        gXMLReplacements = matches;
-        gXMLPreview = [patched substringToIndex:MIN((NSUInteger)700, patched.length)];
-        gDidPatch = YES;
-
-        if (matches > 0 && ![patched isEqualToString:orig]) {
-            [patched writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            IAPLog(@"XML patched: %@ (%ld replacements)", path, (long)matches);
-        } else {
-            IAPLog(@"XML no replacement: %@ preview=%@", path, gXMLPreview);
-        }
-
-        NSString *dumpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"player_info_dump.xml"];
-        [patched writeToFile:dumpPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    } @catch (NSException *e) {
-        IAPLog(@"patchXMLFile exception: %@", e);
+        gPatchingXML = NO;
     }
-
-    gPatchingXML = NO;
 }
 
-/* 拦截 C 层 fopen，确保游戏读存档前已被改写 */
+/* 拦截 fopen / open 读取，确保游戏读取前文件已被改写 */
 static FILE *(*orig_fopen)(const char *, const char *) = NULL;
 static FILE *my_fopen(const char *path, const char *mode) {
     if (!orig_fopen) orig_fopen = dlsym(RTLD_NEXT, "fopen");
-    if (path && !gPatchingXML && strstr(path, "player_info_p2f.xml") && mode && (mode[0] == 'r' || strstr(mode, "rb"))) {
+    if (path && mode && (mode[0] == 'r' || strstr(mode, "rb")) && strstr(path, "player_info_p2f.xml")) {
         patchXMLFile([NSString stringWithUTF8String:path]);
     }
     return orig_fopen ? orig_fopen(path, mode) : NULL;
@@ -222,7 +272,26 @@ static FILE *my_fopen(const char *path, const char *mode) {
    __attribute__ ((section ("__DATA,__interpose"))) = { (const void*)(unsigned long)&_replacement, (const void*)(unsigned long)&_replacee };
 DYLD_INTERPOSE(my_fopen, fopen);
 
-/* ---------------- StoreKit 拦截（保留 v2） ---------------- */
+static int (*orig_open)(const char *, int, ...) = NULL;
+static int my_open(const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    if (!orig_open) orig_open = dlsym(RTLD_NEXT, "open");
+    if (path && (oflag & O_ACCMODE) == O_RDONLY && strstr(path, "player_info_p2f.xml")) {
+        patchXMLFile([NSString stringWithUTF8String:path]);
+    }
+    if (!orig_open) return -1;
+    if (oflag & O_CREAT) return orig_open(path, oflag, mode);
+    return orig_open(path, oflag);
+}
+DYLD_INTERPOSE(my_open, open);
+
+/* ---------------- StoreKit 拦截（保留） ---------------- */
 
 static BOOL classHasOwnMethod(Class cls, SEL sel) {
     unsigned int count = 0;
@@ -272,7 +341,6 @@ static void setupFakeTxClass(void) {
     }), "@@:");
 
     objc_registerClassPair(gFakeTxClass);
-    IAPLog(@"FakeSKPaymentTransaction created");
 }
 
 static id makeFakeTx(id payment) {
@@ -345,7 +413,6 @@ static void my_addObserver(id self, SEL _cmd, id observer) {
         for (id o in gObservers) if (o == observer) return;
         [gObservers addObject:observer];
     }
-    IAPLog(@"addTransactionObserver -> %@ (total %lu)", observer, (unsigned long)gObservers.count);
 }
 
 static void my_removeObserver(id self, SEL _cmd, id observer) {
@@ -400,8 +467,6 @@ static id makeFakeProduct(NSString *pid) {
 }
 
 static void my_productsRequest_start(id self, SEL _cmd) {
-    IAPLog(@"SKProductsRequest start intercepted");
-
     id ids = nil;
     Class c = object_getClass(self);
     while (c && !ids) {
@@ -421,8 +486,6 @@ static void my_productsRequest_start(id self, SEL _cmd) {
     }
 
     NSArray *idList = ids ? (NSArray *)[ids allObjects] : @[];
-    showToast([NSString stringWithFormat:@"请求商品: %@", [idList componentsJoinedByString:@","]]);
-
     NSMutableArray *products = [NSMutableArray array];
     for (id pid in idList) {
         if (![pid isKindOfClass:[NSString class]]) continue;
@@ -475,18 +538,18 @@ __attribute__((constructor))
 static void initIAPBypass(void) {
     @autoreleasepool {
         gObservers = [NSMutableArray array];
+        gXMLLock = [NSObject new];
         setupFakeTxClass();
 
-        /* 1. 先改 XML 存档 */
         NSString *xmlPath = findPlayerInfoPath();
         if (xmlPath) {
+            gFoundXML = YES;
             patchXMLFile(xmlPath);
         } else {
+            gFoundXML = NO;
             gXMLPath = @"未找到 player_info_p2f.xml";
-            IAPLog(@"player_info_p2f.xml NOT FOUND");
         }
 
-        /* 2. 挂 StoreKit hooks */
         NSMutableString *hooked = [NSMutableString string];
         Class qBase = NSClassFromString(@"SKPaymentQueue");
         if (qBase) {
@@ -503,55 +566,32 @@ static void initIAPBypass(void) {
                 Class c = classes[i];
                 if (c == qBase) continue;
                 Class sup = class_getSuperclass(c);
-                BOOL isSub = NO;
                 while (sup) {
-                    if (sup == qBase) { isSub = YES; break; }
-                    sup = class_getSuperclass(sup);
-                }
-                if (isSub) {
-                    hookQueueMethodsOnClass(c, NO);
-                    [hooked appendFormat:@"Q:%s ", class_getName(c)];
-                }
-            }
-            free(classes);
-            [hooked appendString:@"| QueueOK "];
-        }
-
-        Class reqBase = NSClassFromString(@"SKProductsRequest");
-        if (reqBase) {
-            Method m = class_getInstanceMethod(reqBase, @selector(start));
-            if (m) method_setImplementation(m, (IMP)my_productsRequest_start);
-            int num = objc_getClassList(NULL, 0);
-            Class *classes = (Class *)malloc(sizeof(Class) * num);
-            num = objc_getClassList(classes, num);
-            for (int i = 0; i < num; i++) {
-                Class c = classes[i];
-                if (c == reqBase) continue;
-                Class sup = class_getSuperclass(c);
-                while (sup) {
-                    if (sup == reqBase) {
-                        Method mm = class_getInstanceMethod(c, @selector(start));
-                        if (mm) method_setImplementation(mm, (IMP)my_productsRequest_start);
-                        [hooked appendFormat:@"P:%s ", class_getName(c)];
+                    if (sup == qBase) {
+                        hookQueueMethodsOnClass(c, NO);
                         break;
                     }
                     sup = class_getSuperclass(sup);
                 }
             }
             free(classes);
-            [hooked appendString:@"| ProductsOK"];
+            [hooked appendString:@"QueueOK "];
+        }
+
+        Class reqBase = NSClassFromString(@"SKProductsRequest");
+        if (reqBase) {
+            Method m = class_getInstanceMethod(reqBase, @selector(start));
+            if (m) method_setImplementation(m, (IMP)my_productsRequest_start);
+            [hooked appendString:@"ProductsOK"];
         }
         gHookedInfo = hooked;
 
-        IAPLog(@"v3 loaded: %@", [[NSProcessInfo processInfo] operatingSystemVersionString]);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            showToast([NSString stringWithFormat:@"v3 loaded, XML替换%ld处", (long)gXMLReplacements]);
-        });
+        IAPLog(@"v4 loaded. XML found=%d path=%@ replacements=%ld", gFoundXML, gXMLPath, (long)gXMLReplacements);
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             NSString *panel = [NSString stringWithFormat:
-                @"IAPBypass v3\nXML路径: %@\n替换处数: %ld\nHooks: %@\n\n预览:\n%@",
-                gXMLPath ?: @"(nil)", (long)gXMLReplacements, gHookedInfo ?: @"-", gXMLPreview ?: @""];
+                @"IAPBypass v4\nXML: %@\n替换: %ld 处\nHooks: %@\n--- 匹配行/预览 ---\n%@",
+                gXMLPath ?: @"(nil)", (long)gXMLReplacements, gHookedInfo ?: @"-", gXMLMatchedLines ?: gXMLPreview ?: @""];
             showDebugPanel(panel);
         });
     }
