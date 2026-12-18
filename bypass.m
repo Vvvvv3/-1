@@ -113,7 +113,9 @@ static void dumpSQLite(NSMutableString *out) {
                                     const char *cv = (const char *)sqlite3_column_text(s2, i);
                                     [row appendFormat:@"%s=%.40s ", cn ?: "?", cv ?: "NULL"];
                                 }
-                                if (row.length > 160) row = [[row substringToIndex:160] mutableCopy];
+                                if (row.length > 160) {
+                                    row = [[row substringToIndex:160] mutableCopy];
+                                }
                                 [out appendFormat:@"   %@\n", row];
                             }
                             sqlite3_finalize(s2);
@@ -164,14 +166,13 @@ static void scanBinaryStrings(NSMutableString *out) {
             }
         }
         for (NSString *s in found) {
-            if (s.length > 140) s = [s substringToIndex:140];
-            [out appendFormat:@"  %@\n", s];
+            NSString *trimmed = s.length > 140 ? [s substringToIndex:140] : s;
+            [out appendFormat:@"  %@\n", trimmed];
         }
     }
 }
 
 static void hookAVAndWeb(void) {
-    // Hook AVURLAsset initWithURL:options:
     Class avAsset = NSClassFromString(@"AVURLAsset");
     SEL initSel = NSSelectorFromString(@"initWithURL:options:");
     Method m = class_getInstanceMethod(avAsset, initSel);
@@ -184,7 +185,6 @@ static void hookAVAndWeb(void) {
         method_setImplementation(m, newImp);
     }
 
-    // Hook WKWebView loadRequest:
     Class wk = NSClassFromString(@"WKWebView");
     SEL loadSel = NSSelectorFromString(@"loadRequest:");
     Method wm = class_getInstanceMethod(wk, loadSel);
