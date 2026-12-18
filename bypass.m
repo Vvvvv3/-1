@@ -1,14 +1,31 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <stdint.h>
+#import <stdlib.h>
 
-static NSString *gPath = nil;
-static NSData *gData = nil;
+static NSString *gHome = nil;
+static NSArray<NSString *> *gFoundFiles = nil;
+static NSData *gFileData = nil;
 
-static NSString *findPlayerInfoPath(void) {
+static NSString *findFirstDirect(NSString *home) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *home = NSHomeDirectory();
-    if (!home) return nil;
+    NSArray *direct = @[
+        [home stringByAppendingPathComponent:@"Documents/save/player_info_p2f.xml"],
+        [home stringByAppendingPathComponent:@"save/player_info_p2f.xml"],
+        [home stringByAppendingPathComponent:@"Documents/player_info_p2f.xml"]
+    ];
+    for (NSString *p in direct) {
+        if ([fm fileExistsAtPath:p]) return p;
+    }
+    return nil;
+}
+
+static NSArray<NSString *> *findAllPlayerInfo(NSString *home) {
+    NSMutableArray<NSString *> *res = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    NSString *direct = findFirstDirect(home);
+    if (direct) [res addObject:direct];
 
     NSString *docsData = [home stringByAppendingPathComponent:@"Documents/Data/Application"];
     NSArray *dirs = [fm contentsOfDirectoryAtPath:docsData error:nil];
@@ -19,20 +36,36 @@ static NSString *findPlayerInfoPath(void) {
             [base stringByAppendingPathComponent:@"save/player_info_p2f.xml"]
         ];
         for (NSString *p in sub) {
-            if ([fm fileExistsAtPath:p]) return p;
+            if ([fm fileExistsAtPath:p] && ![res containsObject:p]) [res addObject:p];
         }
     }
-    return nil;
+
+    if (res.count == 0) {
+        NSDirectoryEnumerator *en = [fm enumeratorAtPath:home];
+        NSString *rel = nil;
+        int count = 0;
+        while ((rel = [en nextObject]) && count < 20000) {
+            count++;
+            if ([rel.lastPathComponent isEqualToString:@"player_info_p2f.xml"]) {
+                NSString *full = [home stringByAppendingPathComponent:rel];
+                if ([fm fileExistsAtPath:full] && ![res containsObject:full]) [res addObject:full];
+            }
+        }
+    }
+    return res;
 }
 
-static double printableRatio(const uint8_t *buf, size_t len) {
-    if (len == 0) return 0;
-    size_t good = 0;
-    for (size_t i = 0; i < len; i++) {
-        uint8_t c = buf[i];
-        if ((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t') good++;
+static NSString *hexDump(const uint8_t *b, NSUInteger len, NSUInteger maxLen) {
+    NSUInteger n = MIN(len, maxLen);
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < n; i += 16) {
+        [out appendFormat:@"%04lX: ", (unsigned long)i];
+        for (NSUInteger j = 0; j < 16 && i + j < n; j++) {
+            [out appendFormat:@"%02X ", b[i + j]];
+        }
+        [out appendString:@"\n"];
     }
-    return (double)good / (double)len;
+    return out;
 }
 
 static NSString *previewBytes(const uint8_t *buf, size_t len) {
@@ -46,45 +79,6 @@ static NSString *previewBytes(const uint8_t *buf, size_t len) {
         else if (c == '\t') [s appendString:@"\\t"];
         else [s appendFormat:@"·"];
     }
-    return s;
-}
-
-static NSString *hexDump(NSData *data, NSUInteger maxBytes) {
-    const uint8_t *b = data.bytes;
-    NSUInteger len = MIN(data.length, maxBytes);
-    NSMutableString *out = [NSMutableString string];
-    for (NSUInteger i = 0; i < len; i += 16) {
-        [out appendFormat:@"%04lX: ", (unsigned long)i];
-        for (NSUInteger j = 0; j < 16 && i + j < len; j++) {
-            [out appendFormat:@"%02X ", b[i + j]];
-        }
-        [out appendString:@"\n"];
-    }
-    return out;
-}
-
-static NSString *decodeXor(const uint8_t *b, NSUInteger len, NSUInteger off, uint8_t key, uint8_t key2, BOOL two) {
-    if (off >= len) return @"";
-    NSUInteger n = MIN(len - off, (NSUInteger)200);
-    uint8_t *tmp = malloc(n);
-    for (NSUInteger i = 0; i < n; i++) {
-        uint8_t k = two ? ((i % 2 == 0) ? key : key2) : key;
-        tmp[i] = b[off + i] ^ k;
-    }
-    NSString *s = previewBytes(tmp, n);
-    free(tmp);
-    return s;
-}
-
-static NSString *decodeAdd(const uint8_t *b, NSUInteger len, NSUInteger off, uint8_t delta, BOOL sub) {
-    if (off >= len) return @"";
-    NSUInteger n = MIN(len - off, (NSUInteger)200);
-    uint8_t *tmp = malloc(n);
-    for (NSUInteger i = 0; i < n; i++) {
-        tmp[i] = sub ? (uint8_t)(b[off + i] - delta) : (uint8_t)(b[off + i] + delta);
-    }
-    NSString *s = previewBytes(tmp, n);
-    free(tmp);
     return s;
 }
 
@@ -127,92 +121,116 @@ static void showPanel(NSString *text) {
     });
 }
 
+static void buildAndShow(void) {
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"v8 Search/Hex\nHome: %@\n", gHome ?: @"(nil)"];
+    [out appendFormat:@"Found: %lu\n", (unsigned long)gFoundFiles.count];
+    for (NSString *p in gFoundFiles) {
+        [out appendFormat:@"- %@\n", p];
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *target = nil;
+    for (NSString *p in gFoundFiles) {
+        if ([fm fileExistsAtPath:p]) { target = p; break; }
+    }
+
+    if (!target) {
+        [out appendString:@"\n(no player_info_p2f.xml found)\n"];
+        showPanel(out);
+        return;
+    }
+
+    NSData *data = [NSData dataWithContentsOfFile:target];
+    const uint8_t *b = data.bytes;
+    NSUInteger len = data.length;
+    [out appendFormat:@"\nTarget: %@\nSize: %lu\n\nHEX:\n", target, (unsigned long)len];
+    [out appendString:hexDump(b, len, 320)];
+
+    [out appendString:@"\nRAW preview:\n"];
+    [out appendString:previewBytes(b, len)];
+    [out appendString:@"\n\nXOR/ADD candidates:\n"];
+
+    int found = 0;
+    for (NSUInteger off = 0; off <= 24 && off < len && found < 20; off++) {
+        for (int key = 0; key < 256 && found < 20; key++) {
+            NSUInteger n = MIN(len - off, (NSUInteger)128);
+            uint8_t *tmp = malloc(n);
+            size_t good = 0;
+            BOOL hasLt = NO, hasGt = NO;
+            for (NSUInteger i = 0; i < n; i++) {
+                tmp[i] = b[off + i] ^ (uint8_t)key;
+                uint8_t c = tmp[i];
+                if ((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t') good++;
+                if (c == '<') hasLt = YES;
+                if (c == '>') hasGt = YES;
+            }
+            double ratio = (double)good / (double)n;
+            if (ratio > 0.92 && hasLt && hasGt) {
+                [out appendFormat:@"XOR off=%lu key=0x%02X ratio=%.2f: %@\n",
+                    (unsigned long)off, key, ratio, previewBytes(tmp, n)];
+                found++;
+            }
+            free(tmp);
+        }
+    }
+
+    for (NSUInteger off = 0; off <= 20 && off < len && found < 30; off++) {
+        for (int d = 0; d < 256 && found < 30; d++) {
+            for (int mode = 0; mode < 2 && found < 30; mode++) {
+                NSUInteger n = MIN(len - off, (NSUInteger)128);
+                uint8_t *tmp = malloc(n);
+                size_t good = 0;
+                BOOL hasLt = NO, hasGt = NO;
+                for (NSUInteger i = 0; i < n; i++) {
+                    tmp[i] = mode == 0 ? (uint8_t)(b[off + i] + d) : (uint8_t)(b[off + i] - d);
+                    uint8_t c = tmp[i];
+                    if ((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t') good++;
+                    if (c == '<') hasLt = YES;
+                    if (c == '>') hasGt = YES;
+                }
+                double ratio = (double)good / (double)n;
+                if (ratio > 0.92 && hasLt && hasGt) {
+                    [out appendFormat:@"%@ off=%lu d=0x%02X ratio=%.2f: %@\n",
+                        mode == 0 ? @"ADD" : @"SUB", (unsigned long)off, d, ratio, previewBytes(tmp, n)];
+                    found++;
+                }
+                free(tmp);
+            }
+        }
+    }
+
+    if (found == 0) {
+        [out appendString:@"(none)\n"];
+    }
+
+    if (out.length > 14000) {
+        out = [[out substringToIndex:14000] mutableCopy];
+    }
+    showPanel(out);
+}
+
 __attribute__((constructor))
-static void initDump(void) {
+static void initSearch(void) {
     @autoreleasepool {
-        gPath = findPlayerInfoPath();
-        if (gPath) gData = [NSData dataWithContentsOfFile:gPath];
+        gHome = NSHomeDirectory();
+        gFoundFiles = findAllPlayerInfo(gHome);
+        if (gFoundFiles.count > 0) {
+            gFileData = [NSData dataWithContentsOfFile:gFoundFiles.firstObject];
+        }
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
-            NSMutableString *out = [NSMutableString string];
-            [out appendFormat:@"v7 HEX/DECODE\nPath: %@\nSize: %lu\n\nHEX:\n",
-                gPath ?: @"(nil)", (unsigned long)gData.length];
-            [out appendString:hexDump(gData, 192)];
-
-            const uint8_t *b = gData.bytes;
-            NSUInteger len = gData.length;
-            NSMutableArray *cands = [NSMutableArray array];
-
-            for (NSUInteger off = 0; off <= 20 && off < len; off++) {
-                for (int key = 0; key < 256; key++) {
-                    NSUInteger n = MIN(len - off, (NSUInteger)200);
-                    uint8_t *tmp = malloc(n);
-                    size_t good = 0;
-                    BOOL hasLt = NO, hasGt = NO;
-                    for (NSUInteger i = 0; i < n; i++) {
-                        tmp[i] = b[off + i] ^ (uint8_t)key;
-                        uint8_t c = tmp[i];
-                        if ((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t') good++;
-                        if (c == '<') hasLt = YES;
-                        if (c == '>') hasGt = YES;
-                    }
-                    double ratio = (double)good / (double)n;
-                    if (ratio > 0.90 && hasLt && hasGt) {
-                        NSString *pv = previewBytes(tmp, n);
-                        [cands addObject:[NSString stringWithFormat:@"XOR off=%lu key=0x%02X ratio=%.2f\n%@", (unsigned long)off, key, ratio, pv]];
-                    }
-                    free(tmp);
-                    if (cands.count > 60) break;
-                }
-                if (cands.count > 60) break;
+            if (gFoundFiles.count == 0) {
+                gFoundFiles = findAllPlayerInfo(gHome);
             }
+            buildAndShow();
+        });
 
-            // 尝试加减常量
-            for (NSUInteger off = 0; off <= 16 && off < len && cands.count < 30; off++) {
-                for (int d = 0; d < 256; d++) {
-                    for (int mode = 0; mode < 2; mode++) {
-                        NSUInteger n = MIN(len - off, (NSUInteger)200);
-                        uint8_t *tmp = malloc(n);
-                        size_t good = 0;
-                        BOOL hasLt = NO, hasGt = NO;
-                        for (NSUInteger i = 0; i < n; i++) {
-                            tmp[i] = mode == 0 ? (uint8_t)(b[off + i] + d) : (uint8_t)(b[off + i] - d);
-                            uint8_t c = tmp[i];
-                            if ((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t') good++;
-                            if (c == '<') hasLt = YES;
-                            if (c == '>') hasGt = YES;
-                        }
-                        double ratio = (double)good / (double)n;
-                        if (ratio > 0.90 && hasLt && hasGt) {
-                            NSString *pv = previewBytes(tmp, n);
-                            [cands addObject:[NSString stringWithFormat:@"%@ off=%lu d=0x%02X ratio=%.2f\n%@",
-                                mode == 0 ? @"ADD" : @"SUB", (unsigned long)off, d, ratio, pv]];
-                        }
-                        free(tmp);
-                        if (cands.count > 60) break;
-                    }
-                    if (cands.count > 60) break;
-                }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
+            if (gFoundFiles.count == 0) {
+                gFoundFiles = findAllPlayerInfo(gHome);
+                if (gFoundFiles.count > 0) buildAndShow();
             }
-
-            [out appendFormat:@"\nCandidates (%lu):\n", (unsigned long)cands.count];
-            for (NSString *c in cands) {
-                if (out.length > 12000) break;
-                [out appendFormat:@"%@\n---\n", c];
-            }
-
-            if (cands.count == 0) {
-                // 把几组常见猜测直接打印
-                [out appendString:@"\nNo simple XOR/ADD match. Try manual:\n"];
-                for (int key = 0; key < 256 && key < 8; key++) {
-                    // skip
-                }
-                [out appendFormat:@"off8 xor 0xAA: %@\n", decodeXor(b, len, 8, 0xAA, 0, NO)];
-                [out appendFormat:@"off8 xor 0xAB: %@\n", decodeXor(b, len, 8, 0xAB, 0, NO)];
-                [out appendFormat:@"off8 xor 0xFF: %@\n", decodeXor(b, len, 8, 0xFF, 0, NO)];
-            }
-
-            showPanel(out);
         });
     }
 }
