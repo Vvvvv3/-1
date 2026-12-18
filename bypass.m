@@ -3,9 +3,21 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <stdio.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <dlfcn.h>
+#import <stdarg.h>
+#import <string.h>
 
 static NSMutableArray *gObservers = nil;
 static Class gFakeTxClass = Nil;
+static volatile BOOL gPatchingXML = NO;
+static NSString *gXMLPath = nil;
+static NSInteger gXMLReplacements = 0;
+static NSString *gXMLPreview = @"";
+static NSString *gHookedInfo = @"";
+static BOOL gDidPatch = NO;
 
 static void IAPLog(NSString *format, ...) {
     va_list args;
@@ -49,7 +61,7 @@ static void showToast(NSString *text) {
         if (!window) return;
 
         UILabel *toast = [[UILabel alloc] initWithFrame:CGRectMake(20, 80, window.bounds.size.width - 40, 44)];
-        toast.backgroundColor = [UIColor colorWithWhite:0 alpha:0.82];
+        toast.backgroundColor = [UIColor colorWithWhite:0 alpha:0.85];
         toast.textColor = [UIColor yellowColor];
         toast.textAlignment = NSTextAlignmentCenter;
         toast.font = [UIFont systemFontOfSize:13];
@@ -72,8 +84,8 @@ static void showDebugPanel(NSString *text) {
         UIWindow *window = getKeyWindow();
         if (!window) return;
 
-        UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(10, 80, window.bounds.size.width - 20, 320)];
-        panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.86];
+        UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(10, 70, window.bounds.size.width - 20, 340)];
+        panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.88];
         panel.layer.cornerRadius = 10;
         panel.clipsToBounds = YES;
 
@@ -94,6 +106,123 @@ static void showDebugPanel(NSString *text) {
         [window addSubview:panel];
     });
 }
+
+/* ---------------- XML 存档处理 ---------------- */
+
+static NSString *findPlayerInfoPath(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray *roots = [NSMutableArray array];
+    NSString *home = NSHomeDirectory();
+    if (home) [roots addObject:home];
+    NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (docs.count) [roots addObject:docs.firstObject];
+
+    for (NSString *root in roots) {
+        NSString *p1 = [root stringByAppendingPathComponent:@"Documents/save/player_info_p2f.xml"];
+        if ([fm fileExistsAtPath:p1]) return p1;
+        NSString *p2 = [root stringByAppendingPathComponent:@"save/player_info_p2f.xml"];
+        if ([fm fileExistsAtPath:p2]) return p2;
+
+        NSDirectoryEnumerator *en = [fm enumeratorAtPath:root];
+        NSString *rel;
+        int count = 0;
+        while ((rel = [en nextObject]) && count < 4000) {
+            count++;
+            if ([rel hasSuffix:@"player_info_p2f.xml"]) {
+                NSString *full = [root stringByAppendingPathComponent:rel];
+                if ([fm fileExistsAtPath:full]) return full;
+            }
+        }
+    }
+    return nil;
+}
+
+static NSInteger applyRegex(NSMutableString *xml, NSString *pattern, NSString *replacement) {
+    NSError *err = nil;
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:pattern options:NSRegularExpressionCaseInsensitive error:&err];
+    if (!re) return 0;
+    NSInteger n = [re numberOfMatchesInString:xml options:0 range:NSMakeRange(0, xml.length)];
+    if (n > 0) {
+        [re replaceMatchesInString:xml options:0 range:NSMakeRange(0, xml.length) withTemplate:replacement];
+    }
+    return n;
+}
+
+static NSString *patchXMLString(NSString *input, NSInteger *outMatches) {
+    NSMutableString *xml = [input mutableCopy];
+    NSInteger total = 0;
+
+    total += applyRegex(xml,
+        @"(<[^>]*(?:coin|hint|gold|money|credit)[^>]*>\\s*)(\\d+)(\\s*<)",
+        @"${1}999999${3}");
+
+    total += applyRegex(xml,
+        @"(<[^>]*(?:coin|hint|gold|money|credit)[^>]*?\\b(?:val(?:ue)?|count|num|amount|balance)\\s*=\\s*[\"'])(\\d+)([\"'])",
+        @"${1}999999${3}");
+
+    if (outMatches) *outMatches = total;
+    return xml;
+}
+
+static void patchXMLFile(NSString *path) {
+    if (!path || path.length == 0) return;
+    if (gPatchingXML) return;
+    gPatchingXML = YES;
+
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data) { gPatchingXML = NO; return; }
+
+        NSString *orig = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!orig) orig = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+        if (!orig) orig = [[NSString alloc] initWithData:data encoding:NSUTF16StringEncoding];
+        if (!orig) { gPatchingXML = NO; return; }
+
+        NSString *bakPath = [path stringByAppendingString:@".bak"];
+        if (![fm fileExistsAtPath:bakPath]) {
+            [data writeToFile:bakPath atomically:YES];
+        }
+
+        NSInteger matches = 0;
+        NSString *patched = patchXMLString(orig, &matches);
+
+        gXMLPath = path;
+        gXMLReplacements = matches;
+        gXMLPreview = [patched substringToIndex:MIN((NSUInteger)700, patched.length)];
+        gDidPatch = YES;
+
+        if (matches > 0 && ![patched isEqualToString:orig]) {
+            [patched writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            IAPLog(@"XML patched: %@ (%ld replacements)", path, (long)matches);
+        } else {
+            IAPLog(@"XML no replacement: %@ preview=%@", path, gXMLPreview);
+        }
+
+        NSString *dumpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"player_info_dump.xml"];
+        [patched writeToFile:dumpPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } @catch (NSException *e) {
+        IAPLog(@"patchXMLFile exception: %@", e);
+    }
+
+    gPatchingXML = NO;
+}
+
+/* 拦截 C 层 fopen，确保游戏读存档前已被改写 */
+static FILE *(*orig_fopen)(const char *, const char *) = NULL;
+static FILE *my_fopen(const char *path, const char *mode) {
+    if (!orig_fopen) orig_fopen = dlsym(RTLD_NEXT, "fopen");
+    if (path && !gPatchingXML && strstr(path, "player_info_p2f.xml") && mode && (mode[0] == 'r' || strstr(mode, "rb"))) {
+        patchXMLFile([NSString stringWithUTF8String:path]);
+    }
+    return orig_fopen ? orig_fopen(path, mode) : NULL;
+}
+#define DYLD_INTERPOSE(_replacement,_replacee) \
+   __attribute__((used)) static struct{ const void* replacement; const void* replacee; } _interpose_##_replacee \
+   __attribute__ ((section ("__DATA,__interpose"))) = { (const void*)(unsigned long)&_replacement, (const void*)(unsigned long)&_replacee };
+DYLD_INTERPOSE(my_fopen, fopen);
+
+/* ---------------- StoreKit 拦截（保留 v2） ---------------- */
 
 static BOOL classHasOwnMethod(Class cls, SEL sel) {
     unsigned int count = 0;
@@ -180,7 +309,6 @@ static void notifyObservers(SKPaymentQueue *queue, id tx) {
         if (d && ![targets containsObject:d]) [targets addObject:d];
     }
 
-    IAPLog(@"notify %lu targets", (unsigned long)targets.count);
     for (id obs in targets) {
         if ([obs respondsToSelector:@selector(paymentQueue:updatedTransactions:)]) {
             ((void(*)(id, SEL, id, id))objc_msgSend)(obs,
@@ -223,7 +351,6 @@ static void my_addObserver(id self, SEL _cmd, id observer) {
 static void my_removeObserver(id self, SEL _cmd, id observer) {
     if (!observer) return;
     @synchronized (gObservers) { [gObservers removeObject:observer]; }
-    IAPLog(@"removeTransactionObserver -> %@", observer);
 }
 
 static BOOL my_canMakePayments(id self, SEL _cmd) { return YES; }
@@ -262,16 +389,11 @@ static id makeFakeProduct(NSString *pid) {
     for (unsigned int i = 0; i < count; i++) {
         const char *name = ivar_getName(ivars[i]);
         if (!name) continue;
-        if (strstr(name, "productIdentifier"))
-            object_setIvar(p, ivars[i], pid);
-        else if (strstr(name, "localizedTitle"))
-            object_setIvar(p, ivars[i], pid);
-        else if (strstr(name, "localizedDescription"))
-            object_setIvar(p, ivars[i], @"Coin Pack");
-        else if (strstr(name, "priceLocale"))
-            object_setIvar(p, ivars[i], [NSLocale localeWithLocaleIdentifier:@"en_US"]);
-        else if (strstr(name, "price"))
-            object_setIvar(p, ivars[i], [NSDecimalNumber decimalNumberWithString:@"0.99"]);
+        if (strstr(name, "productIdentifier")) object_setIvar(p, ivars[i], pid);
+        else if (strstr(name, "localizedTitle")) object_setIvar(p, ivars[i], pid);
+        else if (strstr(name, "localizedDescription")) object_setIvar(p, ivars[i], @"Coin Pack");
+        else if (strstr(name, "priceLocale")) object_setIvar(p, ivars[i], [NSLocale localeWithLocaleIdentifier:@"en_US"]);
+        else if (strstr(name, "price")) object_setIvar(p, ivars[i], [NSDecimalNumber decimalNumberWithString:@"0.99"]);
     }
     free(ivars);
     return p;
@@ -290,8 +412,7 @@ static void my_productsRequest_start(id self, SEL _cmd) {
             if (name && strstr(name, "roductIdentifier")) {
                 id v = object_getIvar(self, ivars[i]);
                 if ([v isKindOfClass:[NSSet class]] || [v isKindOfClass:[NSArray class]]) {
-                    ids = v;
-                    break;
+                    ids = v; break;
                 }
             }
         }
@@ -300,7 +421,6 @@ static void my_productsRequest_start(id self, SEL _cmd) {
     }
 
     NSArray *idList = ids ? (NSArray *)[ids allObjects] : @[];
-    IAPLog(@"requested products: %@", idList);
     showToast([NSString stringWithFormat:@"请求商品: %@", [idList componentsJoinedByString:@","]]);
 
     NSMutableArray *products = [NSMutableArray array];
@@ -318,10 +438,8 @@ static void my_productsRequest_start(id self, SEL _cmd) {
         for (unsigned int i = 0; i < count; i++) {
             const char *name = ivar_getName(ivars[i]);
             if (!name) continue;
-            if (strstr(name, "products"))
-                object_setIvar(resp, ivars[i], products);
-            else if (strstr(name, "invalid"))
-                object_setIvar(resp, ivars[i], @[]);
+            if (strstr(name, "products")) object_setIvar(resp, ivars[i], products);
+            else if (strstr(name, "invalid")) object_setIvar(resp, ivars[i], @[]);
         }
         free(ivars);
     }
@@ -335,8 +453,7 @@ static void my_productsRequest_start(id self, SEL _cmd) {
             Ivar *ivars = class_copyIvarList(dc, &count);
             for (unsigned int i = 0; i < count; i++) {
                 const char *name = ivar_getName(ivars[i]);
-                if (name && strstr(name, "elegate"))
-                    delegate = object_getIvar(self, ivars[i]);
+                if (name && strstr(name, "elegate")) delegate = object_getIvar(self, ivars[i]);
             }
             free(ivars);
             dc = class_getSuperclass(dc);
@@ -347,88 +464,11 @@ static void my_productsRequest_start(id self, SEL _cmd) {
         if (delegate && resp && [delegate respondsToSelector:@selector(productsRequest:didReceiveResponse:)]) {
             ((void(*)(id, SEL, id, id))objc_msgSend)(delegate,
                 @selector(productsRequest:didReceiveResponse:), self, resp);
-            IAPLog(@"fake products delivered: %lu", (unsigned long)products.count);
-            showToast([NSString stringWithFormat:@"已返回假商品 %lu 个", (unsigned long)products.count]);
         }
         if (delegate && [delegate respondsToSelector:@selector(requestDidFinish:)]) {
             ((void(*)(id, SEL, id))objc_msgSend)(delegate, @selector(requestDidFinish:), self);
         }
     });
-}
-
-static BOOL containsKeyword(NSString *s) {
-    NSArray *kws = @[@"coin", @"gold", @"money", @"hint", @"reward", @"purchase", @"buy",
-                     @"iap", @"store", @"shop", @"billing", @"product", @"transaction",
-                     @"payment", @"receipt", @"verify", @"inapp", @"sku"];
-    for (NSString *k in kws) {
-        if ([s rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound)
-            return YES;
-    }
-    return NO;
-}
-
-static NSString *scanCandidatesText(void) {
-    NSMutableString *out = [NSMutableString string];
-    [out appendString:@"IAPBypass v2 诊断\n"];
-
-    Class qClass = NSClassFromString(@"SKPaymentQueue");
-    Class dqClass = object_getClass([SKPaymentQueue defaultQueue]);
-    [out appendFormat:@"defaultQueue: %s (base %s)\n", class_getName(dqClass), qClass ? class_getName(qClass) : "nil"];
-
-    NSMutableArray *qSubs = [NSMutableArray array];
-    NSMutableArray *pSubs = [NSMutableArray array];
-    Class pClass = NSClassFromString(@"SKProductsRequest");
-
-    int num = objc_getClassList(NULL, 0);
-    Class *classes = (Class *)malloc(sizeof(Class) * num);
-    num = objc_getClassList(classes, num);
-
-    NSMutableArray *candidates = [NSMutableArray array];
-
-    for (int i = 0; i < num; i++) {
-        Class c = classes[i];
-        const char *cn = class_getName(c);
-        if (!cn) continue;
-        NSString *name = [NSString stringWithUTF8String:cn];
-
-        Class sup = class_getSuperclass(c);
-        while (sup) {
-            if (qClass && sup == qClass) [qSubs addObject:name];
-            if (pClass && sup == pClass) [pSubs addObject:name];
-            sup = class_getSuperclass(sup);
-        }
-
-        if (candidates.count >= 35) continue;
-
-        BOOL classMatch = containsKeyword(name) || [name hasPrefix:@"_TtC"] || [name containsString:@"StoreKit"];
-        NSMutableArray *mHits = [NSMutableArray array];
-
-        unsigned int mc = 0;
-        Method *methods = class_copyMethodList(c, &mc);
-        for (unsigned int j = 0; j < mc; j++) {
-            NSString *mn = NSStringFromSelector(method_getName(methods[j]));
-            if (containsKeyword(mn)) {
-                [mHits addObject:mn];
-                if (mHits.count >= 3) break;
-            }
-        }
-        free(methods);
-
-        if (mHits.count > 0) {
-            NSString *line = [NSString stringWithFormat:@"%@: %@", name, [mHits componentsJoinedByString:@","]];
-            [candidates addObject:line];
-        } else if (classMatch && candidates.count < 20) {
-            [candidates addObject:name];
-        }
-    }
-    free(classes);
-
-    [out appendFormat:@"QueueSubs: %@\n", [qSubs componentsJoinedByString:@","] ?: @"-"];
-    [out appendFormat:@"ProductsSubs: %@\n", [pSubs componentsJoinedByString:@","] ?: @"-"];
-    [out appendString:@"--- 候选类/方法 ---\n"];
-    for (NSString *line in candidates) [out appendFormat:@"%@\n", line];
-
-    return out;
 }
 
 __attribute__((constructor))
@@ -437,18 +477,24 @@ static void initIAPBypass(void) {
         gObservers = [NSMutableArray array];
         setupFakeTxClass();
 
-        IAPLog(@"v2 loaded: %@", [[NSProcessInfo processInfo] operatingSystemVersionString]);
+        /* 1. 先改 XML 存档 */
+        NSString *xmlPath = findPlayerInfoPath();
+        if (xmlPath) {
+            patchXMLFile(xmlPath);
+        } else {
+            gXMLPath = @"未找到 player_info_p2f.xml";
+            IAPLog(@"player_info_p2f.xml NOT FOUND");
+        }
 
+        /* 2. 挂 StoreKit hooks */
+        NSMutableString *hooked = [NSMutableString string];
         Class qBase = NSClassFromString(@"SKPaymentQueue");
         if (qBase) {
             hookQueueMethodsOnClass(qBase, YES);
-
             Method cm = class_getClassMethod(qBase, @selector(canMakePayments));
             if (cm) method_setImplementation(cm, (IMP)my_canMakePayments);
-
-            SEL cmn = NSSelectorFromString(@"canMakePaymentsUsingNetworks:");
-            Method cmnM = class_getClassMethod(qBase, cmn);
-            if (cmnM) method_setImplementation(cmnM, (IMP)my_canMakePaymentsUsingNetworks);
+            Method cmn = class_getClassMethod(qBase, NSSelectorFromString(@"canMakePaymentsUsingNetworks:"));
+            if (cmn) method_setImplementation(cmn, (IMP)my_canMakePaymentsUsingNetworks);
 
             int num = objc_getClassList(NULL, 0);
             Class *classes = (Class *)malloc(sizeof(Class) * num);
@@ -464,28 +510,49 @@ static void initIAPBypass(void) {
                 }
                 if (isSub) {
                     hookQueueMethodsOnClass(c, NO);
-                    IAPLog(@"hooked queue subclass: %s", class_getName(c));
+                    [hooked appendFormat:@"Q:%s ", class_getName(c)];
                 }
             }
             free(classes);
+            [hooked appendString:@"| QueueOK "];
         }
 
         Class reqBase = NSClassFromString(@"SKProductsRequest");
         if (reqBase) {
             Method m = class_getInstanceMethod(reqBase, @selector(start));
             if (m) method_setImplementation(m, (IMP)my_productsRequest_start);
-            IAPLog(@"SKProductsRequest hooked");
+            int num = objc_getClassList(NULL, 0);
+            Class *classes = (Class *)malloc(sizeof(Class) * num);
+            num = objc_getClassList(classes, num);
+            for (int i = 0; i < num; i++) {
+                Class c = classes[i];
+                if (c == reqBase) continue;
+                Class sup = class_getSuperclass(c);
+                while (sup) {
+                    if (sup == reqBase) {
+                        Method mm = class_getInstanceMethod(c, @selector(start));
+                        if (mm) method_setImplementation(mm, (IMP)my_productsRequest_start);
+                        [hooked appendFormat:@"P:%s ", class_getName(c)];
+                        break;
+                    }
+                    sup = class_getSuperclass(sup);
+                }
+            }
+            free(classes);
+            [hooked appendString:@"| ProductsOK"];
         }
+        gHookedInfo = hooked;
 
-        IAPLog(@"v2 hooks installed");
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            showToast(@"IAPBypass v2 loaded");
+        IAPLog(@"v3 loaded: %@", [[NSProcessInfo processInfo] operatingSystemVersionString]);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            showToast([NSString stringWithFormat:@"v3 loaded, XML替换%ld处", (long)gXMLReplacements]);
         });
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-            NSString *text = scanCandidatesText();
-            IAPLog(@"scan:\n%@", text);
-            showDebugPanel(text);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+            NSString *panel = [NSString stringWithFormat:
+                @"IAPBypass v3\nXML路径: %@\n替换处数: %ld\nHooks: %@\n\n预览:\n%@",
+                gXMLPath ?: @"(nil)", (long)gXMLReplacements, gHookedInfo ?: @"-", gXMLPreview ?: @""];
+            showDebugPanel(panel);
         });
     }
 }
