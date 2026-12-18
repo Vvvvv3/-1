@@ -11,11 +11,12 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
             -miphoneos-version-min=15.0 \
             -isysroot "$SDK" \
-            -framework Foundation -framework StoreKit -framework UIKit \
+            -framework Foundation -framework UIKit -framework AVFoundation -framework WebKit \
+            -lsqlite3 \
             -o bypass.dylib bypass.m
           codesign -s - --force bypass.dylib
           file bypass.dylib
       - uses: actions/upload-artifact@v4
         with:
           name: bypass-dylib
-          path: bypass.dylib
+          path: bypass.dylib 
