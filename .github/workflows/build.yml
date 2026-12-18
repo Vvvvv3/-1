@@ -2,13 +2,15 @@ name: build-dylib
 on: [push, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Compile dylib
         run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
             -miphoneos-version-min=15.0 \
+            -isysroot "$SDK" \
             -framework Foundation -framework StoreKit -framework UIKit \
             -o bypass.dylib bypass.m
           codesign -s - --force bypass.dylib
