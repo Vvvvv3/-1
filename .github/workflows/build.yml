@@ -1,0 +1,19 @@
+name: build-dylib
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile dylib
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
+            -miphoneos-version-min=15.0 \
+            -framework Foundation -framework StoreKit -framework UIKit \
+            -o bypass.dylib bypass.m
+          codesign -s - --force bypass.dylib
+          file bypass.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bypass-dylib
+          path: bypass.dylib
